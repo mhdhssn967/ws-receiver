@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Unity WebRTC Receiver</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.socket.io/4.7.4/socket.io.min.js"></script>
+    <style>
+        /* Custom font for aesthetics */
+        body { font-family: 'Inter', sans-serif; }
+    </style>
+</head>
+<body class="bg-gray-50 min-h-screen flex flex-col items-center p-4">
+
+    <div class="w-full max-w-4xl bg-white shadow-xl rounded-xl p-6 md:p-8 space-y-6">
+        <h1 class="text-3xl font-extrabold text-blue-600 border-b pb-2">
+            💻 WebRTC Receiver (Viewer)
+        </h1>
+        <p class="text-gray-600">Connect to a Unity stream by entering the same Room ID.</p>
+
+        <!-- Status Display -->
+        <div id="status" class="status p-3 bg-blue-100 text-blue-800 rounded-lg font-medium">
+            Status: Connecting to signaling server...
+        </div>
+
+        <!-- Video Stream Area -->
+        <div class="aspect-video bg-gray-900 rounded-lg overflow-hidden shadow-2xl">
+            <video id="remoteVideo" autoplay playsinline class="w-full h-full object-contain"></video>
+        </div>
+        
+        <!-- Controls -->
+        <div class="flex flex-col sm:flex-row gap-3 items-stretch">
+            <input 
+                type="text" 
+                id="roomIdInput" 
+                value="testRoom123" 
+                placeholder="Enter Room ID"
+                class="flex-grow p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 text-lg"
+            >
+            <button 
+                onclick="joinRoom()" 
+                id="joinButton" 
+                disabled
+                class="py-3 px-6 bg-green-600 text-white font-bold rounded-lg shadow-md hover:bg-green-700 transition duration-150 disabled:bg-gray-400 disabled:cursor-not-allowed"
+            >
+                Join Room & Wait
+            </button>
+        </div>
+
+    </div>
+
+    <script>
+        // Set up global environment variables for Firebase (required by all canvases)
+        // Note: We access global variables via `window` to avoid ReferenceError (Temporal Dead Zone issue)
+        // when redeclaring them with 'const' in the local scope.
+        const appId = typeof window.__app_id !== 'undefined' ? window.__app_id : 'default-app-id';
+        const firebaseConfig = typeof window.__firebase_config !== 'undefined' ? JSON.parse(window.__firebase_config) : {};
+        // Note: We are using Socket.IO, so Firebase setup is not required for this specific app.
+
+        const SIGNALING_SERVER_URL = "https://signaling-server-happymoves.onrender.com";
+        const socket = io(SIGNALING_SERVER_URL, {
+            // Force WebSockets for consistency with the rest of the stack
+            transports: ["websocket"] 
+        });
+        
+        const remoteVideo = document.getElementById('remoteVideo');
+        const statusDiv = document.getElementById('status');
+        const joinButton = document.getElementById('joinButton');
+
+        let peerConnection;
+        let roomId;
+
+        socket.on('connect', () => {
+            statusDiv.className = 'p-3 bg-blue-100 text-blue-800 rounded-lg font-medium';
+            statusDiv.innerHTML = `Status: Connected to signaling server (ID: ${socket.id}). Click **Join** to start.`;
+            joinButton.disabled = false;
+        });
+
+        socket.on('connect_error', (err) => {
+            statusDiv.className = 'p-3 bg-red-100 text-red-800 rounded-lg font-medium';
+            statusDiv.innerHTML = `Status: Connection Error: ${err.message}`;
+            joinButton.disabled = true;
+        });
+
+        socket.on('error', (data) => {
+            console.error('Server Error:', data);
+            statusDiv.className = 'p-3 bg-red-100 text-red-800 rounded-lg font-medium';
+            statusDiv.innerHTML = `Status: Server Error - ${data.message || 'Check console.'}`;
+        });
+
+        socket.on('joined', (data) => {
+            console.log('Joined room:', data.roomId, 'Participants:', data.participants);
+            statusDiv.className = 'p-3 bg-green-100 text-green-800 rounded-lg font-medium';
+            statusDiv.innerHTML = `Status: Joined room **${data.roomId}**. Waiting for sender's stream...`;
+        });
+
+        socket.on('offer', async (data) => {
+            console.log('Received Offer from:', data.from);
+            statusDiv.className = 'p-3 bg-yellow-100 text-yellow-800 rounded-lg font-medium animate-pulse';
+            statusDiv.innerHTML = `Status: Received Offer from **${data.from}**. Creating Answer...`;
+            
+            if (!peerConnection) createPeerConnection();
+
+            try {
+                // Set the received Offer as the remote description
+                await peerConnection.setRemoteDescription(new RTCSessionDescription(data.sdp));
+
+                // Create the Answer
+                const answer = await peerConnection.createAnswer();
+                await peerConnection.setLocalDescription(answer);
+
+                // Send the Answer back to the sender
+                socket.emit('answer', {
+                    roomId: roomId,
+                    sdp: peerConnection.localDescription,
+                    toSocketId: data.from // Send back to the specific sender
+                });
+                console.log('Answer sent back to:', data.from);
+                statusDiv.className = 'p-3 bg-blue-100 text-blue-800 rounded-lg font-medium';
+                statusDiv.innerHTML = `Status: Answer sent. Waiting for stream negotiation (ICE)...`;
+
+            } catch (e) {
+                console.error('Error handling offer:', e);
+                statusDiv.className = 'p-3 bg-red-100 text-red-800 rounded-lg font-medium';
+                statusDiv.innerHTML = `Status: Error handling offer. Check console.`;
+            }
+        });
+
+        socket.on('ice-candidate', async (data) => {
+            // Note: The structure here expects the candidate object directly, which matches how 
+            // the Unity sender (and most SIO signaling servers) sends it.
+            try {
+                if (peerConnection && data.candidate) {
+                    await peerConnection.addIceCandidate(data.candidate);
+                }
+            } catch (e) {
+                console.error('Error adding received ice candidate:', e);
+            }
+        });
+        
+        socket.on('peer-left', (data) => {
+            console.log('Peer left:', data.socketId);
+            if (peerConnection) {
+                peerConnection.close();
+                peerConnection = null;
+                remoteVideo.srcObject = null;
+                statusDiv.className = 'p-3 bg-red-100 text-red-800 rounded-lg font-medium';
+                statusDiv.innerHTML = `Status: Peer **${data.socketId.substring(0, 8)}...** left. Waiting for new stream.`;
+            }
+        });
+
+
+        function joinRoom() {
+            roomId = document.getElementById('roomIdInput').value.trim();
+            if (!roomId) return alert('Please enter a Room ID');
+
+            joinButton.disabled = true;
+            statusDiv.className = 'p-3 bg-blue-100 text-blue-800 rounded-lg font-medium';
+            statusDiv.innerHTML = 'Status: Joining room...';
+            
+            // Join the room on the signaling server
+            socket.emit('join', { roomId: roomId });
+        }
+
+        function createPeerConnection() {
+            const config = {
+                iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+            };
+            
+            peerConnection = new RTCPeerConnection(config);
+
+            // Handle ICE candidate generation
+            peerConnection.onicecandidate = ({ candidate }) => {
+                if (candidate) {
+                    // Send the candidate to the other peer via the signaling server
+                    socket.emit('ice-candidate', { 
+                        roomId: roomId, 
+                        candidate: candidate 
+                    });
+                }
+            };
+
+            // When the remote peer adds a track (the video stream)
+            peerConnection.ontrack = (event) => {
+                console.log('Received remote stream track.');
+                remoteVideo.srcObject = event.streams[0];
+                statusDiv.className = 'p-3 bg-green-500 text-white rounded-lg font-bold shadow-lg';
+                statusDiv.innerHTML = 'Status: STREAMING LIVE!';
+            };
+
+            // Update UI based on overall connection status
+            peerConnection.onconnectionstatechange = () => {
+                const state = peerConnection.connectionState;
+                console.log('Connection state:', state);
+                let message = `Status: Peer connection state: **${state.toUpperCase()}**`;
+                let className = 'p-3 rounded-lg font-medium';
+
+                if (state === 'connected') {
+                    // Let the ontrack handler manage the 'STREAMING LIVE' message
+                    return; 
+                } else if (state === 'disconnected' || state === 'failed' || state === 'closed') {
+                    className += ' bg-red-100 text-red-800';
+                    message = `Status: **${state.toUpperCase()}!** Stream interrupted. Check Unity status.`;
+                    remoteVideo.srcObject = null;
+                } else if (state === 'connecting') {
+                    className += ' bg-yellow-100 text-yellow-800 animate-pulse';
+                    message += `. Retrying negotiation...`;
+                }
+
+                statusDiv.className = className;
+                statusDiv.innerHTML = message;
+            };
+            
+            // Logs a warning for ICE instability (but doesn't initiate full restart)
+            peerConnection.oniceconnectionstatechange = () => {
+                if (peerConnection.iceConnectionState === 'disconnected' || peerConnection.iceConnectionState === 'failed') {
+                    console.warn("ICE connection lost or failed. Attempting to recover...");
+                }
+            };
+        }
+        
+        // Expose joinRoom globally for the button click
+        window.joinRoom = joinRoom;
+    </script>
+
+</body>
+</html>
