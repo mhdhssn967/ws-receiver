@@ -1,228 +1,204 @@
-<!DOCTYPE html>
-<html lang="en">
+<!doctype html>
+<html>
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Unity WebRTC Receiver</title>
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script src="https://cdn.socket.io/4.7.4/socket.io.min.js"></script>
-    <style>
-        /* Custom font for aesthetics */
-        body { font-family: 'Inter', sans-serif; }
-    </style>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>WebRTC Receiver (Offerer)</title>
+  <style>
+    body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; padding: 18px; background:#111; color:#eee; }
+    #controls { margin-bottom:12px; }
+    button { padding:8px 12px; margin-right:8px; border-radius:6px; border: none; cursor:pointer; }
+    #video { width: 100%; max-width: 960px; background:#000; border-radius:8px; box-shadow: 0 6px 18px rgba(0,0,0,0.6); }
+    #log { margin-top:12px; max-width:960px; white-space:pre-wrap; background:#0b0b0b; padding:10px; border-radius:6px; height:180px; overflow:auto; }
+    label { font-size:0.9rem; color:#ccc; margin-right:8px; }
+    input[type=text] { padding:6px; border-radius:6px; border:1px solid #333; background:#0b0b0b; color:#eee; width:300px; }
+  </style>
 </head>
-<body class="bg-gray-50 min-h-screen flex flex-col items-center p-4">
+<body>
+  <h2>WebRTC Receiver — Offerer (connects to wss://ws-bridge.onrender.com)</h2>
 
-    <div class="w-full max-w-4xl bg-white shadow-xl rounded-xl p-6 md:p-8 space-y-6">
-        <h1 class="text-3xl font-extrabold text-blue-600 border-b pb-2">
-            💻 WebRTC Receiver (Viewer)
-        </h1>
-        <p class="text-gray-600">Connect to a Unity stream by entering the same Room ID.</p>
+  <div id="controls">
+    <label for="wsUrl">WebSocket URL</label>
+    <input id="wsUrl" type="text" value="wss://ws-bridge.onrender.com" />
+    <button id="btnConnect">Connect & Create Offer</button>
+    <button id="btnHangup" disabled>Hang up</button>
+  </div>
 
-        <!-- Status Display -->
-        <div id="status" class="status p-3 bg-blue-100 text-blue-800 rounded-lg font-medium">
-            Status: Connecting to signaling server...
-        </div>
+  <video id="video" autoplay playsinline controls></video>
 
-        <!-- Video Stream Area -->
-        <div class="aspect-video bg-gray-900 rounded-lg overflow-hidden shadow-2xl">
-            <video id="remoteVideo" autoplay playsinline class="w-full h-full object-contain"></video>
-        </div>
-        
-        <!-- Controls -->
-        <div class="flex flex-col sm:flex-row gap-3 items-stretch">
-            <input 
-                type="text" 
-                id="roomIdInput" 
-                value="testRoom123" 
-                placeholder="Enter Room ID"
-                class="flex-grow p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 text-lg"
-            >
-            <button 
-                onclick="joinRoom()" 
-                id="joinButton" 
-                disabled
-                class="py-3 px-6 bg-green-600 text-white font-bold rounded-lg shadow-md hover:bg-green-700 transition duration-150 disabled:bg-gray-400 disabled:cursor-not-allowed"
-            >
-                Join Room & Wait
-            </button>
-        </div>
+  <div id="log"></div>
 
-    </div>
+<script>
+/*
+  Receiver logic:
+  - Connects to WebSocket signaling (Render URL)
+  - Creates RTCPeerConnection with STUN (same as Unity)
+  - Adds a recvonly video transceiver so browser asks for video
+  - Creates/sets local offer, sends { type: "offer", sdp: "<sdp>" }
+  - Handles incoming "answer" -> setRemoteDescription
+  - Handles incoming "ice-candidate" -> addIceCandidate
+  - Sends our ICE candidates as { type: "ice-candidate", candidate: "...", sdpMid: "...", sdpMLineIndex: 0 }
+*/
 
-    <script>
-        // Set up global environment variables for Firebase (required by all canvases)
-        // Note: We access global variables via `window` to avoid ReferenceError (Temporal Dead Zone issue)
-        // when redeclaring them with 'const' in the local scope.
-        const appId = typeof window.__app_id !== 'undefined' ? window.__app_id : 'default-app-id';
-        const firebaseConfig = typeof window.__firebase_config !== 'undefined' ? JSON.parse(window.__firebase_config) : {};
-        // Note: We are using Socket.IO, so Firebase setup is not required for this specific app.
+const logEl = document.getElementById('log');
+function log(...args) { console.log(...args); logEl.textContent += args.join(' ') + '\n'; logEl.scrollTop = logEl.scrollHeight; }
 
-        const SIGNALING_SERVER_URL = "https://signaling-server-happymoves.onrender.com";
-        const socket = io(SIGNALING_SERVER_URL, {
-            // Force WebSockets for consistency with the rest of the stack
-            transports: ["websocket"] 
-        });
-        
-        const remoteVideo = document.getElementById('remoteVideo');
-        const statusDiv = document.getElementById('status');
-        const joinButton = document.getElementById('joinButton');
+let ws = null;
+let pc = null;
+let remoteStream = null;
+const videoEl = document.getElementById('video');
 
-        let peerConnection;
-        let roomId;
+const defaultStun = { urls: ['stun:stun.l.google.com:19302'] };
 
-        socket.on('connect', () => {
-            statusDiv.className = 'p-3 bg-blue-100 text-blue-800 rounded-lg font-medium';
-            statusDiv.innerHTML = `Status: Connected to signaling server (ID: ${socket.id}). Click **Join** to start.`;
-            joinButton.disabled = false;
-        });
+document.getElementById('btnConnect').addEventListener('click', start);
+document.getElementById('btnHangup').addEventListener('click', hangup);
 
-        socket.on('connect_error', (err) => {
-            statusDiv.className = 'p-3 bg-red-100 text-red-800 rounded-lg font-medium';
-            statusDiv.innerHTML = `Status: Connection Error: ${err.message}`;
-            joinButton.disabled = true;
-        });
+async function start() {
+  const wsUrl = document.getElementById('wsUrl').value.trim();
+  if (!wsUrl) { alert('Enter WebSocket URL'); return; }
 
-        socket.on('error', (data) => {
-            console.error('Server Error:', data);
-            statusDiv.className = 'p-3 bg-red-100 text-red-800 rounded-lg font-medium';
-            statusDiv.innerHTML = `Status: Server Error - ${data.message || 'Check console.'}`;
-        });
+  log('Connecting to signaling:', wsUrl);
+  try {
+    ws = new WebSocket(wsUrl);
+  } catch (e) {
+    log('WebSocket construct error:', e);
+    return;
+  }
 
-        socket.on('joined', (data) => {
-            console.log('Joined room:', data.roomId, 'Participants:', data.participants);
-            statusDiv.className = 'p-3 bg-green-100 text-green-800 rounded-lg font-medium';
-            statusDiv.innerHTML = `Status: Joined room **${data.roomId}**. Waiting for sender's stream...`;
-        });
+  ws.onopen = () => {
+    log('WebSocket OPEN');
+    createPeerAndOffer();
+    document.getElementById('btnHangup').disabled = false;
+    document.getElementById('btnConnect').disabled = true;
+  };
 
-        socket.on('offer', async (data) => {
-            console.log('Received Offer from:', data.from);
-            statusDiv.className = 'p-3 bg-yellow-100 text-yellow-800 rounded-lg font-medium animate-pulse';
-            statusDiv.innerHTML = `Status: Received Offer from **${data.from}**. Creating Answer...`;
-            
-            if (!peerConnection) createPeerConnection();
+  ws.onmessage = (ev) => {
+    // Expect newline-delimited JSON forwarded by bridge; Render will provide msg as string.
+    const msgText = (typeof ev.data === 'string') ? ev.data : new TextDecoder().decode(ev.data);
+    let msg;
+    try {
+      msg = JSON.parse(msgText);
+    } catch (e) {
+      log('Invalid JSON from signaling:', msgText);
+      return;
+    }
+    handleSignalingMessage(msg);
+  };
 
-            try {
-                // Set the received Offer as the remote description
-                await peerConnection.setRemoteDescription(new RTCSessionDescription(data.sdp));
+  ws.onclose = (ev) => {
+    log('WebSocket closed', ev.code, ev.reason);
+    cleanup();
+  };
 
-                // Create the Answer
-                const answer = await peerConnection.createAnswer();
-                await peerConnection.setLocalDescription(answer);
+  ws.onerror = (ev) => {
+    log('WebSocket error', ev);
+  };
+}
 
-                // Send the Answer back to the sender
-                socket.emit('answer', {
-                    roomId: roomId,
-                    sdp: peerConnection.localDescription,
-                    toSocketId: data.from // Send back to the specific sender
-                });
-                console.log('Answer sent back to:', data.from);
-                statusDiv.className = 'p-3 bg-blue-100 text-blue-800 rounded-lg font-medium';
-                statusDiv.innerHTML = `Status: Answer sent. Waiting for stream negotiation (ICE)...`;
+function sendSignaling(msg) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    log('WS not open — cannot send', msg);
+    return;
+  }
+  const text = JSON.stringify(msg);
+  ws.send(text);
+  log('Sent -> signaling:', msg.type);
+}
 
-            } catch (e) {
-                console.error('Error handling offer:', e);
-                statusDiv.className = 'p-3 bg-red-100 text-red-800 rounded-lg font-medium';
-                statusDiv.innerHTML = `Status: Error handling offer. Check console.`;
-            }
-        });
+// Create RTCPeerConnection and offer a recv-only video transceiver
+async function createPeerAndOffer() {
+  pc = new RTCPeerConnection({ iceServers: [defaultStun] });
+  pc.onicecandidate = (e) => {
+    if (!e.candidate) return;
+    const cand = {
+      type: 'ice-candidate',
+      candidate: e.candidate.candidate,
+      sdpMid: e.candidate.sdpMid,
+      sdpMLineIndex: e.candidate.sdpMLineIndex
+    };
+    sendSignaling(cand);
+    log('Local ICE -> queued');
+  };
 
-        socket.on('ice-candidate', async (data) => {
-            // Note: The structure here expects the candidate object directly, which matches how 
-            // the Unity sender (and most SIO signaling servers) sends it.
-            try {
-                if (peerConnection && data.candidate) {
-                    await peerConnection.addIceCandidate(data.candidate);
-                }
-            } catch (e) {
-                console.error('Error adding received ice candidate:', e);
-            }
-        });
-        
-        socket.on('peer-left', (data) => {
-            console.log('Peer left:', data.socketId);
-            if (peerConnection) {
-                peerConnection.close();
-                peerConnection = null;
-                remoteVideo.srcObject = null;
-                statusDiv.className = 'p-3 bg-red-100 text-red-800 rounded-lg font-medium';
-                statusDiv.innerHTML = `Status: Peer **${data.socketId.substring(0, 8)}...** left. Waiting for new stream.`;
-            }
-        });
+  pc.ontrack = (ev) => {
+    log('ontrack', ev);
+    // Some browsers deliver streams in ev.streams
+    if (ev.streams && ev.streams[0]) {
+      videoEl.srcObject = ev.streams[0];
+      remoteStream = ev.streams[0];
+      log('Attached remote stream');
+    } else {
+      // fallback: create stream from track
+      if (!remoteStream) remoteStream = new MediaStream();
+      remoteStream.addTrack(ev.track);
+      videoEl.srcObject = remoteStream;
+      log('Attached track to remote stream');
+    }
+  };
 
+  // Add a recvonly transceiver so Unity knows we want video
+  pc.addTransceiver('video', { direction: 'recvonly' });
 
-        function joinRoom() {
-            roomId = document.getElementById('roomIdInput').value.trim();
-            if (!roomId) return alert('Please enter a Room ID');
+  // Create offer
+  log('Creating offer...');
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  log('Local description set (offer). Sending offer to signaling.');
+  sendSignaling({ type: 'offer', sdp: offer.sdp });
+}
 
-            joinButton.disabled = true;
-            statusDiv.className = 'p-3 bg-blue-100 text-blue-800 rounded-lg font-medium';
-            statusDiv.innerHTML = 'Status: Joining room...';
-            
-            // Join the room on the signaling server
-            socket.emit('join', { roomId: roomId });
-        }
+// Handle incoming signaling messages
+async function handleSignalingMessage(msg) {
+  if (!msg || !msg.type) { log('Bad signaling message', msg); return; }
 
-        function createPeerConnection() {
-            const config = {
-                iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
-            };
-            
-            peerConnection = new RTCPeerConnection(config);
+  log('Signaling <-', msg.type);
 
-            // Handle ICE candidate generation
-            peerConnection.onicecandidate = ({ candidate }) => {
-                if (candidate) {
-                    // Send the candidate to the other peer via the signaling server
-                    socket.emit('ice-candidate', { 
-                        roomId: roomId, 
-                        candidate: candidate 
-                    });
-                }
-            };
+  if (msg.type === 'answer') {
+    if (!pc) { log('No RTCPeerConnection to apply answer'); return; }
+    try {
+      const desc = { type: 'answer', sdp: msg.sdp };
+      await pc.setRemoteDescription(new RTCSessionDescription(desc));
+      log('Answer applied (remote description set).');
+    } catch (e) {
+      log('Error setting remote desc (answer):', e);
+    }
+  } else if (msg.type === 'ice-candidate' || msg.type === 'candidate') {
+    // Unity sends "ice-candidate" per its scripts
+    if (!pc) { log('No RTCPeerConnection to add candidate'); return; }
+    try {
+      const candidateInit = {
+        candidate: msg.candidate,
+        sdpMid: msg.sdpMid,
+        sdpMLineIndex: msg.sdpMLineIndex
+      };
+      await pc.addIceCandidate(candidateInit);
+      log('Added remote ICE candidate');
+    } catch (e) {
+      log('Error adding ICE candidate:', e);
+    }
+  } else if (msg.type === 'offer') {
+    // unlikely — Unity expects offer from us. But handle gracefully.
+    log('Received unexpected offer from signaling; ignoring (we are offerer).');
+  } else {
+    log('Unrecognized signaling type:', msg.type);
+  }
+}
 
-            // When the remote peer adds a track (the video stream)
-            peerConnection.ontrack = (event) => {
-                console.log('Received remote stream track.');
-                remoteVideo.srcObject = event.streams[0];
-                statusDiv.className = 'p-3 bg-green-500 text-white rounded-lg font-bold shadow-lg';
-                statusDiv.innerHTML = 'Status: STREAMING LIVE!';
-            };
+function hangup() {
+  if (ws) { try { ws.close(); } catch {} ws = null; }
+  if (pc) { try { pc.close(); } catch {} pc = null; }
+  if (videoEl) { videoEl.srcObject = null; }
+  log('Hung up.');
+  document.getElementById('btnHangup').disabled = true;
+  document.getElementById('btnConnect').disabled = false;
+}
 
-            // Update UI based on overall connection status
-            peerConnection.onconnectionstatechange = () => {
-                const state = peerConnection.connectionState;
-                console.log('Connection state:', state);
-                let message = `Status: Peer connection state: **${state.toUpperCase()}**`;
-                let className = 'p-3 rounded-lg font-medium';
-
-                if (state === 'connected') {
-                    // Let the ontrack handler manage the 'STREAMING LIVE' message
-                    return; 
-                } else if (state === 'disconnected' || state === 'failed' || state === 'closed') {
-                    className += ' bg-red-100 text-red-800';
-                    message = `Status: **${state.toUpperCase()}!** Stream interrupted. Check Unity status.`;
-                    remoteVideo.srcObject = null;
-                } else if (state === 'connecting') {
-                    className += ' bg-yellow-100 text-yellow-800 animate-pulse';
-                    message += `. Retrying negotiation...`;
-                }
-
-                statusDiv.className = className;
-                statusDiv.innerHTML = message;
-            };
-            
-            // Logs a warning for ICE instability (but doesn't initiate full restart)
-            peerConnection.oniceconnectionstatechange = () => {
-                if (peerConnection.iceConnectionState === 'disconnected' || peerConnection.iceConnectionState === 'failed') {
-                    console.warn("ICE connection lost or failed. Attempting to recover...");
-                }
-            };
-        }
-        
-        // Expose joinRoom globally for the button click
-        window.joinRoom = joinRoom;
-    </script>
-
+function cleanup() {
+  if (pc) { try { pc.close(); } catch {} pc = null; }
+  if (videoEl) { videoEl.srcObject = null; }
+  document.getElementById('btnHangup').disabled = true;
+  document.getElementById('btnConnect').disabled = false;
+}
+</script>
 </body>
 </html>
